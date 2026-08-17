@@ -1,0 +1,4 @@
+/data
+/recon
+/recon_smoke
+x11_stubs/*.so.6
