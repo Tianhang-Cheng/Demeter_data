@@ -40,6 +40,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from tqdm.auto import tqdm
 
 IMAGE_SUFFIXES: frozenset[str] = frozenset({".png", ".jpg", ".jpeg"})
 
@@ -125,7 +126,9 @@ def compute_neighbour_differences(frame_paths: list[Path], metrics: list[FrameMe
         metrics: Metrics in the same order as `frame_paths`.
     """
     previous: np.ndarray | None = None
-    for frame_path, frame_metrics in zip(frame_paths, metrics):
+    for frame_path, frame_metrics in tqdm(list(zip(frame_paths, metrics)),
+                                          desc="[filter] frame diffs", unit="frame",
+                                          dynamic_ncols=True):
         current = load_grey(frame_path, long_side=256).astype(np.float32)
         if previous is not None:
             frame_metrics.diff_prev = float(np.abs(current - previous).mean())
@@ -367,7 +370,9 @@ def run_pre_filter(
     frame_paths = list_frames(scene_dir)
     tasks = [(index, path.name, str(path)) for index, path in enumerate(frame_paths)]
     with ProcessPoolExecutor(max_workers=workers) as pool:
-        metrics = list(pool.map(compute_frame_metrics, tasks, chunksize=8))
+        metrics = list(tqdm(pool.map(compute_frame_metrics, tasks, chunksize=8),
+                            total=len(tasks), desc=f"[filter] score {scene_dir.name}",
+                            unit="frame", dynamic_ncols=True))
     compute_neighbour_differences(frame_paths, metrics)
 
     median_sharpness = float(np.median([frame.sharpness for frame in metrics]))

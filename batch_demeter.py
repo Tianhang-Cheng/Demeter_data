@@ -4,14 +4,16 @@ Linux replacement for the vendored `batch.py` (which hard-codes Windows paths
 and a `COLMAP.bat`). Lives next to the data; the 2DGS checkout is only used as
 a library of entry points, its path is `--gs_dir`.
 
-Six stages per video:
+Eight stages per video:
 
     1. extract  frames        <gs_dir>/extract_frames.py   (OpenCV, reads .MOV)
     2. filter   frame QC      filter_frames.py --mode pre  (CPU metrics)
-    3. sfm      camera poses  sfm_pycolmap.py              (glomap / global mapper)
-    4. views    train views   filter_frames.py --mode post (registration QC)
-    5. train    2DGS          <gs_dir>/train.py
-    6. mesh     TSDF mesh     <gs_dir>/render.py
+    3. color    white balance color_normalize.py           (match frames to each other)
+    4. sfm      camera poses  sfm_pycolmap.py              (glomap / global mapper)
+    5. views    train views   filter_frames.py --mode post (registration QC)
+    6. train    2DGS          <gs_dir>/train.py
+    7. mesh     TSDF mesh     <gs_dir>/render.py
+    8. upload   results -> S3 <s3_cli> s3 cp (opt-in: needs --s3_dest)
 
 Processing order follows `data/correspondence.csv`, so the same plant is
 reconstructed across all capture dates before moving on to the next plant
@@ -22,16 +24,27 @@ Layout produced (one scene directory per video, date folders mirrored):
     <out_root>/<date>/<video_stem>/input/                   kept frames
     <out_root>/<date>/<video_stem>/input_rejected/          frames the QC dropped
     <out_root>/<date>/<video_stem>/frame_quality.json       per-frame metrics
+    <out_root>/<date>/<video_stem>/color_stats.json         per-frame colour gains
     <out_root>/<date>/<video_stem>/images/, sparse/0/       SfM result
     <out_root>/<date>/<video_stem>/sfm_stats.json           mapper stats
     <out_root>/<date>/<video_stem>/train_views.txt          views 2DGS trains on
     <out_root>/<date>/<video_stem>/scene_qc.json            registration verdict
     <out_root>/<date>/<video_stem>/train/ours_14500/fuse_decimated.ply
     <out_root>/<date>/<video_stem>/logs/<stage>.log
+    <out_root>/<date>/<video_stem>/.uploaded                 upload marker (uri + what)
     <out_root>/manifest.json                                per-video status
 
-Scheduling: stages 1-4 are CPU bound (the pycolmap wheels have no CUDA SIFT) and
-run in a CPU pool; stages 5-6 run in a GPU pool whose workers each pin one CUDA
+Uploads mirror that layout under `<s3_dest>/recon/<date>/<video_stem>/`, so
+several nodes can write into one destination; the manifest goes to
+`<s3_dest>/manifest/`.
+
+Multi-node: `--shard I/N` splits the job list deterministically (by plant, so a
+plant's whole time series is reconstructed on one node). Run the identical
+command on every node with I = 0 … N-1; each writes its own
+`manifest_shard<I>of<N>.json`.
+
+Scheduling: stages 1-5 are CPU bound (the pycolmap wheels have no CUDA SIFT) and
+run in a CPU pool; stages 6-7 run in a GPU pool whose workers each pin one CUDA
 device. Videos flow from the CPU pool into the GPU pool as they finish, so SfM
 of later videos overlaps training of earlier ones.
 
@@ -43,7 +56,9 @@ Examples
     python batch_demeter.py --dry_run                       # plan only
     python batch_demeter.py --plants 1 --gpus 0             # one plant, all dates
     python batch_demeter.py --gpus 0,1 --jobs_per_gpu 2 --sfm_workers 10
-    python batch_demeter.py --stages extract,filter,sfm,views --sfm_workers 16
+    python batch_demeter.py --stages extract,filter,color,sfm,views --sfm_workers 16
+    python batch_demeter.py --shard 0/4 --gpus 0,1,2,3,4,5,6,7 \
+        --s3_dest s3://img-gen/experiments/tianhang/demeter_result   # node 1 of 4
 """
 
 from __future__ import annotations
@@ -53,6 +68,8 @@ import csv
 import json
 import os
 import queue
+import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -60,6 +77,8 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import cv2
 
 SCRIPT_DIR: Path = Path(__file__).resolve().parent
 DEFAULT_DATA_ROOT: Path = SCRIPT_DIR / "data"
@@ -71,9 +90,48 @@ DEFAULT_GS_DIR: Path = Path("/mnt/task_runtime/Demeter/third_party/2d-gaussian-s
 # and `--iterations` must exceed it.
 SAVE_ITERATION: int = 14500
 
-STAGES: tuple[str, ...] = ("extract", "filter", "sfm", "views", "train", "mesh")
-CPU_STAGES: tuple[str, ...] = ("extract", "filter", "sfm", "views")
+STAGES: tuple[str, ...] = ("extract", "filter", "color", "sfm", "views", "train", "mesh", "upload")
+CPU_STAGES: tuple[str, ...] = ("extract", "filter", "color", "sfm", "views")
 GPU_STAGES: tuple[str, ...] = ("train", "mesh")
+UPLOAD_STAGES: tuple[str, ...] = ("upload",)
+
+# what `--upload_what` selects, as `aws s3 cp --recursive` filter patterns
+# (applied in order, later rules win; `*` matches across '/')
+UPLOAD_FILTERS: dict[str, tuple[str, ...]] = {
+    "mesh": (
+        "--exclude", "*",
+        "--include", "*fuse_decimated.ply",
+        "--include", "*sparse/0/*",
+        "--include", "scene_qc.json",
+        "--include", "sfm_stats.json",
+        "--include", "frame_quality.json",
+        "--include", "color_stats.json",
+        "--include", "train_views.txt",
+        "--include", "cameras.json",
+        "--include", "cfg_args",
+        "--exclude", "*distorted*",
+    ),
+    "mesh+gaussians": (
+        "--exclude", "*",
+        "--include", "*fuse_decimated.ply",
+        "--include", "*sparse/0/*",
+        "--include", "scene_qc.json",
+        "--include", "sfm_stats.json",
+        "--include", "frame_quality.json",
+        "--include", "color_stats.json",
+        "--include", "train_views.txt",
+        "--include", "cameras.json",
+        "--include", "cfg_args",
+        "--include", f"point_cloud/iteration_{SAVE_ITERATION}/point_cloud.ply",
+        "--exclude", "*distorted*",
+    ),
+    "all": (),
+}
+
+# COLMAP / glog lines look like
+# "I20260817 05:37:36.164089 140595628459584 pairing.cc:485] Processing image [3/141]";
+# the timestamp and thread id eat half the terminal width, so drop them when echoing.
+GLOG_PREFIX = re.compile(r"^[IWEF]\d{8} [\d:.]+ \d+ ")
 
 
 @dataclass
@@ -277,6 +335,50 @@ def build_job_list(args: argparse.Namespace) -> list[SceneJob]:
     return jobs
 
 
+def shard_key(job: SceneJob, unit: str) -> object:
+    """Return the value a job is sharded on.
+
+    Args:
+        job: The scene job.
+        unit: ``"scene"`` (every video its own unit) or ``"plant"`` (all dates of
+            one plant stay together, so a time series is reconstructed on one node).
+
+    Returns:
+        The grouping key.
+    """
+    if unit == "plant":
+        # videos missing from correspondence.csv have no plant, group them by name
+        return job.plant_index if job.plant_index is not None else job.video_path.stem
+    return job.name
+
+
+def apply_shard(jobs: list[SceneJob], shard_index: int, num_shards: int, unit: str) -> list[SceneJob]:
+    """Keep only the jobs this node is responsible for.
+
+    Assignment is deterministic from the job order alone -- distinct keys are
+    numbered in order of first appearance and handed out round-robin -- so every
+    node computes the same split without talking to the others.
+
+    Args:
+        jobs: Jobs in processing order (all nodes must pass the same list).
+        shard_index: This node's index, 0-based.
+        num_shards: Total number of nodes.
+        unit: Sharding unit, see `shard_key`.
+
+    Returns:
+        The subset of `jobs` belonging to `shard_index`, order preserved.
+    """
+    ordinals: dict[object, int] = {}
+    mine: list[SceneJob] = []
+    for job in jobs:
+        key = shard_key(job, unit)
+        if key not in ordinals:
+            ordinals[key] = len(ordinals)
+        if ordinals[key] % num_shards == shard_index:
+            mine.append(job)
+    return mine
+
+
 def count_images(directory: Path) -> int:
     """Count image files in a directory.
 
@@ -316,12 +418,76 @@ def checkpoint_path(scene_dir: Path) -> Path:
     return scene_dir / "point_cloud" / f"iteration_{SAVE_ITERATION}" / "point_cloud.ply"
 
 
-def stage_is_done(stage: str, job: SceneJob) -> bool:
+def upload_marker_path(scene_dir: Path) -> Path:
+    """Return the marker file that records a completed upload.
+
+    Args:
+        scene_dir: Scene root.
+
+    Returns:
+        Path to `.uploaded` inside the scene directory.
+    """
+    return scene_dir / ".uploaded"
+
+
+def expected_frame_count(video_path: Path, fps: float) -> int | None:
+    """Predict how many frames `extract_frames.py` should write for a video.
+
+    Read from the container metadata only (no decoding), so this is cheap enough
+    to call for every scene on every run.
+
+    Args:
+        video_path: Source video.
+        fps: Sampling rate the extraction uses.
+
+    Returns:
+        Expected frame count, or None if the metadata is unusable.
+    """
+    capture = cv2.VideoCapture(str(video_path))
+    try:
+        num_frames = capture.get(cv2.CAP_PROP_FRAME_COUNT)
+        source_fps = capture.get(cv2.CAP_PROP_FPS)
+    finally:
+        capture.release()
+    if num_frames <= 0 or source_fps <= 0:
+        return None
+    return max(1, int(num_frames / source_fps * fps))
+
+
+def extract_is_complete(job: SceneJob, args: argparse.Namespace) -> bool:
+    """Check whether `input/` holds a *complete* extraction of the video.
+
+    A plain "is `input/` non-empty" test is not enough: an extraction killed
+    half-way (Ctrl-C, OOM, a full disk) leaves a truncated `input/`, and since
+    the missing frames are the tail of the clip the camera never finishes its
+    orbit -- SfM and training then succeed on a partial scene and the hole only
+    shows up in the mesh.
+
+    Args:
+        job: The scene job to inspect.
+        args: Parsed CLI arguments (`fps`, `min_extract_ratio`).
+
+    Returns:
+        True if the extraction can be skipped.
+    """
+    found = count_images(job.scene_dir / "input")
+    if found == 0:
+        return False
+    expected = expected_frame_count(job.video_path, args.fps)
+    if expected is None:
+        return True  # unreadable metadata: trust what is on disk rather than loop
+    if args.max_frames is not None:
+        expected = min(expected, args.max_frames)  # extract_frames.py stops at the cap
+    return found >= args.min_extract_ratio * expected
+
+
+def stage_is_done(stage: str, job: SceneJob, args: argparse.Namespace) -> bool:
     """Check whether a stage's outputs already exist.
 
     Args:
         stage: One of `STAGES`.
         job: The scene job to inspect.
+        args: Parsed CLI arguments.
 
     Returns:
         True if the stage can be skipped.
@@ -330,9 +496,11 @@ def stage_is_done(stage: str, job: SceneJob) -> bool:
         ValueError: If `stage` is unknown.
     """
     if stage == "extract":
-        return count_images(job.scene_dir / "input") > 0
+        return extract_is_complete(job, args)
     if stage == "filter":
         return (job.scene_dir / "frame_quality.json").exists()
+    if stage == "color":
+        return (job.scene_dir / "color_stats.json").exists()
     if stage == "sfm":
         return (job.scene_dir / "sparse" / "0" / "points3D.bin").exists()
     if stage == "views":
@@ -341,7 +509,223 @@ def stage_is_done(stage: str, job: SceneJob) -> bool:
         return checkpoint_path(job.scene_dir).exists()
     if stage == "mesh":
         return mesh_path(job.scene_dir).exists()
+    if stage == "upload":
+        return upload_marker_path(job.scene_dir).exists()
     raise ValueError(f"unknown stage: {stage!r}")
+
+
+def format_duration(seconds: float) -> str:
+    """Format a duration compactly.
+
+    Args:
+        seconds: Duration in seconds.
+
+    Returns:
+        ``"42s"``, ``"3.5m"`` or ``"1.2h"``.
+    """
+    if seconds < 60.0:
+        return f"{seconds:.0f}s"
+    if seconds < 3600.0:
+        return f"{seconds / 60.0:.1f}m"
+    return f"{seconds / 3600.0:.1f}h"
+
+
+class ProgressReporter:
+    """Live progress display for a batch run.
+
+    Worker threads report stage transitions here; the reporter owns the terminal
+    (a tqdm bar per phase plus event lines) and keeps a list of what is currently
+    running so a heartbeat can show it. Everything is guarded by one lock, so it
+    is safe to call from any worker thread.
+
+    Attributes:
+        mode: ``"bar"`` (tqdm), ``"plain"`` (one line per event) or ``"none"``
+            (failures only).
+        totals: Number of scenes each phase will process, keyed by phase name.
+    """
+
+    def __init__(self, mode: str, totals: dict[str, int]) -> None:
+        """Create the reporter and, in bar mode, the progress bars.
+
+        Args:
+            mode: Display mode, see the class docstring.
+            totals: Scene count per phase, e.g. ``{"cpu": 199, "gpu": 199}``.
+        """
+        self.mode: str = mode
+        self.totals: dict[str, int] = totals
+        self._lock: threading.Lock = threading.Lock()
+        self._started_at: float = time.perf_counter()
+        self._active: dict[tuple[str, str], float] = {}
+        self._counts: dict[str, int] = {"done": 0, "skipped": 0, "failed": 0}
+        self._bars: dict[str, object] = {}
+        if mode == "bar":
+            try:
+                from tqdm.auto import tqdm  # local import: only needed in bar mode
+            except ImportError:
+                self.mode = "plain"
+            else:
+                for position, (phase, total) in enumerate(totals.items()):
+                    self._bars[phase] = tqdm(total=total, desc=f"{phase:<3}", unit="scene",
+                                             position=position, dynamic_ncols=True, leave=True)
+
+    def write(self, message: str, force: bool = False) -> None:
+        """Print a line without breaking the progress bars.
+
+        Args:
+            message: Text to print.
+            force: Print even in ``"none"`` mode (used for failures).
+        """
+        if self.mode == "none" and not force:
+            return
+        bar = next(iter(self._bars.values()), None)
+        if bar is not None:
+            bar.write(message)  # type: ignore[attr-defined]
+        else:
+            print(message, flush=True)
+
+    def stage_started(self, job: SceneJob, stage: str) -> None:
+        """Record that a stage began.
+
+        Args:
+            job: The scene job.
+            stage: Stage name.
+        """
+        with self._lock:
+            self._active[(job.name, stage)] = time.perf_counter()
+        if self.mode == "plain":
+            self.write(f"[{format_duration(time.perf_counter() - self._started_at)}] "
+                       f"{job.name} :: {stage} started")
+
+    def stage_finished(self, job: SceneJob, stage: str, status: str, seconds: float) -> None:
+        """Record that a stage ended and print one line about it.
+
+        Args:
+            job: The scene job.
+            stage: Stage name.
+            status: Status string stored on the job.
+            seconds: Wall-clock time the stage took.
+        """
+        with self._lock:
+            self._active.pop((job.name, stage), None)
+            key = ("failed" if status.startswith("failed")
+                   else "skipped" if status.startswith("skipped") else "done")
+            self._counts[key] += 1
+        if key == "skipped":
+            return  # nothing happened, saying so for 199 scenes is just noise
+        elapsed = format_duration(time.perf_counter() - self._started_at)
+        self.write(f"[{elapsed}] {job.name} :: {stage} {key} in {format_duration(seconds)}",
+                   force=(key == "failed"))
+
+    def phase_finished(self, phase: str) -> None:
+        """Advance the bar of a phase by one scene.
+
+        Args:
+            phase: Phase name used in `totals`.
+        """
+        bar = self._bars.get(phase)
+        if bar is not None:
+            bar.update(1)  # type: ignore[attr-defined]
+
+    def status_line(self) -> str:
+        """Build the heartbeat line: totals plus what is running right now.
+
+        Returns:
+            A single line, e.g. ``"[12.0m] done=34 failed=0 | running: ..."``.
+        """
+        now = time.perf_counter()
+        with self._lock:
+            running = sorted(self._active.items(), key=lambda item: item[1])
+            counts = dict(self._counts)
+        parts = [f"{scene} {stage} {format_duration(now - start)}"
+                 for (scene, stage), start in running[:6]]
+        if len(running) > 6:
+            parts.append(f"(+{len(running) - 6} more)")
+        return (f"[{format_duration(now - self._started_at)}] "
+                f"done={counts['done']} skipped={counts['skipped']} failed={counts['failed']} "
+                f"| running: {', '.join(parts) if parts else 'nothing'}")
+
+    def heartbeat(self) -> None:
+        """Print the heartbeat line and refresh the bar postfixes."""
+        with self._lock:
+            running = len(self._active)
+            failed = self._counts["failed"]
+        for bar in self._bars.values():
+            bar.set_postfix(running=running, failed=failed, refresh=True)  # type: ignore[attr-defined]
+        self.write(self.status_line(), force=True)
+
+    def close(self) -> None:
+        """Close the progress bars."""
+        for bar in self._bars.values():
+            bar.close()  # type: ignore[attr-defined]
+        self._bars.clear()
+
+
+def stream_child_output(
+    command: list[str],
+    cwd: Path,
+    env: dict[str, str] | None,
+    timeout: float | None,
+    log_file: object,
+    prefix: str,
+    reporter: ProgressReporter,
+    min_interval: float,
+) -> int:
+    """Run a child process, writing its output to a log and echoing it live.
+
+    The child's own progress bars redraw with carriage returns, so output is
+    split on both `\\r` and `\\n` and the terminal only gets the newest line at
+    most every `min_interval` seconds -- enough for a heartbeat like
+    ``iter 3000/15000`` without flooding the batch's own display.
+
+    Args:
+        command: Argv to execute.
+        cwd: Working directory for the child.
+        env: Environment for the child (None = inherit).
+        timeout: Seconds before the child is killed (None = no limit).
+        log_file: Open text file receiving the full output.
+        prefix: Label prepended to echoed lines.
+        reporter: Display to echo through.
+        min_interval: Minimum seconds between echoed lines.
+
+    Returns:
+        The child's exit code.
+
+    Raises:
+        subprocess.TimeoutExpired: If the child had to be killed.
+    """
+    process = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, bufsize=0)
+    watchdog = threading.Timer(timeout, process.kill) if timeout else None
+    if watchdog is not None:
+        watchdog.start()
+
+    pending = b""
+    last_echo = 0.0
+    assert process.stdout is not None
+    try:
+        while True:
+            chunk = process.stdout.read(4096)
+            if not chunk:
+                break
+            log_file.write(chunk.decode("utf-8", "replace"))  # type: ignore[attr-defined]
+            log_file.flush()  # type: ignore[attr-defined]
+            pending += chunk
+            fragments = re.split(rb"[\r\n]", pending)
+            pending = fragments.pop()
+            lines = [fragment.decode("utf-8", "replace").strip()
+                     for fragment in fragments if fragment.strip()]
+            now = time.monotonic()
+            if lines and now - last_echo >= min_interval:
+                reporter.write(f"{prefix} {GLOG_PREFIX.sub('', lines[-1])}")
+                last_echo = now
+        returncode = process.wait()
+    finally:
+        if watchdog is not None:
+            timed_out = not watchdog.is_alive()
+            watchdog.cancel()
+            if timed_out:
+                raise subprocess.TimeoutExpired(command, timeout)
+    return returncode
 
 
 def run_stage_command(
@@ -352,6 +736,8 @@ def run_stage_command(
     env: dict[str, str] | None,
     timeout: float | None,
     dry_run: bool,
+    reporter: ProgressReporter | None = None,
+    tee: bool = False,
 ) -> None:
     """Run one stage as a subprocess, sending its output to a per-stage log.
 
@@ -366,6 +752,8 @@ def run_stage_command(
         env: Environment for the child process (None = inherit).
         timeout: Seconds before the stage is killed (None = no limit).
         dry_run: Print the command instead of running it.
+        reporter: Display used when `tee` is set.
+        tee: Echo the child's output to the terminal as well as the log.
 
     Raises:
         RuntimeError: If the subprocess exits non-zero or times out.
@@ -382,15 +770,29 @@ def run_stage_command(
         log_file.write(f"$ {' '.join(command)}\n\n")
         log_file.flush()
         try:
-            subprocess.run(
-                command,
-                cwd=cwd,
-                env=env,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                check=True,
-                timeout=timeout,
-            )
+            if tee and reporter is not None:
+                returncode = stream_child_output(
+                    command=command,
+                    cwd=cwd,
+                    env=env,
+                    timeout=timeout,
+                    log_file=log_file,
+                    prefix=f"  {job.name} {stage} |",
+                    reporter=reporter,
+                    min_interval=2.0,
+                )
+                if returncode != 0:
+                    raise subprocess.CalledProcessError(returncode, command)
+            else:
+                subprocess.run(
+                    command,
+                    cwd=cwd,
+                    env=env,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    check=True,
+                    timeout=timeout,
+                )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(f"{stage} timed out after {timeout}s, see {log_path}") from exc
         except subprocess.CalledProcessError as exc:
@@ -441,6 +843,31 @@ def build_filter_command(job: SceneJob, args: argparse.Namespace) -> list[str]:
         "--min_diff", str(args.min_diff),
         "--workers", str(args.filter_workers),
     ]
+
+
+def build_color_command(job: SceneJob, args: argparse.Namespace) -> list[str]:
+    """Build the white-balance normalisation command.
+
+    Args:
+        job: The scene job.
+        args: Parsed CLI arguments.
+
+    Returns:
+        Argv for `color_normalize.py`.
+    """
+    command = [
+        sys.executable,
+        str(SCRIPT_DIR / "color_normalize.py"),
+        "-s", str(job.scene_dir),
+        "--strength", str(args.color_strength),
+        "--exposure", args.color_exposure,
+        "--smooth_window", str(args.color_smooth_window),
+        "--workers", str(args.color_workers),
+        "--no_verify",  # the second measuring pass doubles the cost of the stage
+    ]
+    if args.color_reference is not None:
+        command += ["--reference_json", str(args.color_reference)]
+    return command
 
 
 def build_sfm_command(job: SceneJob, args: argparse.Namespace) -> list[str]:
@@ -538,13 +965,52 @@ def build_mesh_command(job: SceneJob, args: argparse.Namespace) -> list[str]:
     ]
 
 
+def scene_s3_uri(job: SceneJob, args: argparse.Namespace) -> str:
+    """Return the S3 prefix a scene is uploaded to.
+
+    The date/video layout of `--out_root` is mirrored under `<s3_dest>/recon/`,
+    so several nodes can upload into the same destination without colliding.
+
+    Args:
+        job: The scene job.
+        args: Parsed CLI arguments.
+
+    Returns:
+        URI such as ``s3://bucket/prefix/recon/03312026/IMG_7811``.
+    """
+    return f"{args.s3_dest.rstrip('/')}/recon/{job.date}/{job.video_path.stem}"
+
+
+def build_upload_command(job: SceneJob, args: argparse.Namespace) -> list[str]:
+    """Build the per-scene S3 upload command.
+
+    Args:
+        job: The scene job.
+        args: Parsed CLI arguments.
+
+    Returns:
+        Argv for `<s3_cli> s3 cp --recursive`, filtered by `--upload_what`.
+    """
+    return [
+        *args.s3_cli.split(),
+        "s3", "cp",
+        str(job.scene_dir),
+        scene_s3_uri(job, args),
+        "--recursive",
+        "--only-show-errors",
+        *UPLOAD_FILTERS[args.upload_what],
+    ]
+
+
 COMMAND_BUILDERS: dict[str, object] = {
     "extract": build_extract_command,
     "filter": build_filter_command,
+    "color": build_color_command,
     "sfm": build_sfm_command,
     "views": build_views_command,
     "train": build_train_command,
     "mesh": build_mesh_command,
+    "upload": build_upload_command,
 }
 
 
@@ -610,6 +1076,7 @@ def run_stage_sequence(
     stages: tuple[str, ...],
     args: argparse.Namespace,
     env: dict[str, str] | None,
+    reporter: ProgressReporter,
 ) -> bool:
     """Run a consecutive group of stages for one video.
 
@@ -618,6 +1085,7 @@ def run_stage_sequence(
         stages: Stages to attempt, in order.
         args: Parsed CLI arguments.
         env: Environment for the subprocesses (None = inherit).
+        reporter: Display to report stage transitions to.
 
     Returns:
         True if every requested stage ended in a non-failure state.
@@ -626,9 +1094,11 @@ def run_stage_sequence(
         if stage not in args.stages:
             job.status[stage] = "not requested"
             continue
-        if not args.force and stage_is_done(stage, job):
+        if not args.force and stage_is_done(stage, job, args):
             job.status[stage] = "skipped"
+            reporter.stage_finished(job, stage, "skipped", 0.0)
             continue
+        reporter.stage_started(job, stage)
         start = time.perf_counter()
         try:
             run_stage_command(
@@ -639,29 +1109,108 @@ def run_stage_sequence(
                 env=env,
                 timeout=args.stage_timeout,
                 dry_run=args.dry_run,
+                reporter=reporter,
+                tee=args.tee,
             )
             job.status[stage] = "done"
+            if stage == "upload" and not args.dry_run:
+                # the s3 CLI leaves nothing behind locally, so record the upload
+                # ourselves; this is what makes the stage resumable
+                upload_marker_path(job.scene_dir).write_text(
+                    json.dumps({"uri": scene_s3_uri(job, args), "what": args.upload_what}) + "\n")
         except RuntimeError as exc:
             job.status[stage] = f"failed: {exc}"
-            print(f"[batch] {job.name} :: {stage} FAILED: {exc}")
-            return False
-        finally:
+            reporter.stage_finished(job, stage, job.status[stage], time.perf_counter() - start)
             job.timings[stage] = time.perf_counter() - start
+            return False
+        job.timings[stage] = time.perf_counter() - start
+        reporter.stage_finished(job, stage, job.status[stage], job.timings[stage])
     return True
 
 
-def run_cpu_stages(job: SceneJob, args: argparse.Namespace) -> SceneJob:
+def reset_scene(job: SceneJob) -> list[str]:
+    """Delete every derived artifact of a scene, keeping `logs/` and nothing else.
+
+    Used when an extraction turns out to be truncated: everything downstream was
+    computed from the wrong frame set, so poses, gaussians and mesh all have to
+    go -- leaving them would let `stage_is_done` skip straight past the rebuild.
+
+    Args:
+        job: The scene job to reset.
+
+    Returns:
+        Names of the entries that were removed.
+    """
+    removed: list[str] = []
+    for name in ("input", "input_rejected", "images", "distorted", "sparse", "stereo",
+                 "point_cloud", "train", "frame_quality.json", "scene_qc.json",
+                 "sfm_stats.json", "color_stats.json", "train_views.txt", "cameras.json",
+                 "cfg_args", "input.ply", ".uploaded"):
+        target = job.scene_dir / name
+        if not target.exists():
+            continue
+        if target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+        else:
+            target.unlink(missing_ok=True)
+        removed.append(name)
+    return removed
+
+
+def handle_incomplete_extract(job: SceneJob, args: argparse.Namespace,
+                              reporter: ProgressReporter) -> bool:
+    """Deal with a scene whose `input/` holds a partial extraction.
+
+    An interrupted extraction is worse than a missing one: the tail of the clip
+    is absent, so the camera orbit is incomplete, yet every later stage happily
+    succeeds on what is there. `--reextract_incomplete` rebuilds the scene from
+    scratch; by default the scene is failed instead, because the rebuild throws
+    away whatever training already ran on it.
+
+    Args:
+        job: The scene job to inspect.
+        args: Parsed CLI arguments.
+        reporter: Display to report through.
+
+    Returns:
+        True if processing may continue, False if the scene was failed.
+    """
+    found = count_images(job.scene_dir / "input")
+    if found == 0 or extract_is_complete(job, args):
+        return True
+    expected = expected_frame_count(job.video_path, args.fps)
+    if expected is not None and args.max_frames is not None:
+        expected = min(expected, args.max_frames)
+    detail = f"{found} frames on disk, expected ~{expected} at {args.fps} fps"
+    if args.reextract_incomplete:
+        removed = reset_scene(job)
+        reporter.write(f"[batch] {job.name} :: incomplete extraction ({detail}), "
+                       f"rebuilding from scratch (removed {', '.join(removed)})", force=True)
+        return True
+    job.status["extract"] = (f"failed: incomplete extraction ({detail}); rerun with "
+                             f"--reextract_incomplete or --videos {job.video_path.stem} --force")
+    reporter.stage_finished(job, "extract", job.status["extract"], 0.0)
+    return False
+
+
+def run_cpu_stages(job: SceneJob, args: argparse.Namespace, reporter: ProgressReporter) -> SceneJob:
     """Run extraction, frame QC, SfM and the training-view selection.
 
     Args:
         job: The scene job to process.
         args: Parsed CLI arguments.
+        reporter: Display to report stage transitions to.
 
     Returns:
         The same job, with `status` / `timings` filled in for these stages.
     """
     job.scene_dir.mkdir(parents=True, exist_ok=True)
-    run_stage_sequence(job, CPU_STAGES, args, env=None)
+    if "extract" in args.stages and not args.force and not handle_incomplete_extract(
+            job, args, reporter):
+        reporter.phase_finished("cpu")
+        return job
+    run_stage_sequence(job, CPU_STAGES, args, env=None, reporter=reporter)
+    reporter.phase_finished("cpu")
     return job
 
 
@@ -669,16 +1218,22 @@ def run_gpu_stages(
     job: SceneJob,
     args: argparse.Namespace,
     gpu_queue: "queue.Queue[str]",
+    reporter: ProgressReporter,
 ) -> SceneJob:
-    """Run 2DGS training and mesh extraction, pinned to one CUDA device.
+    """Run 2DGS training, mesh extraction and the S3 upload for one scene.
 
-    Scenes whose registration ratio is below `--min_registration_ratio` are
-    skipped instead of burning ~20 GPU minutes on unusable poses.
+    Scenes whose registration ratio is below `--min_registration_ratio` are not
+    trained -- that would burn ~20 GPU minutes on unusable poses -- but they are
+    still uploaded, so their QC files end up archived with everything else.
+
+    The GPU slot is borrowed only for the stages that need it; the upload runs
+    outside it so a slow transfer does not idle a card.
 
     Args:
         job: The scene job to process.
         args: Parsed CLI arguments.
         gpu_queue: Pool of CUDA device ids to borrow from.
+        reporter: Display to report stage transitions to.
 
     Returns:
         The same job, with `status` / `timings` filled in for these stages.
@@ -688,26 +1243,32 @@ def run_gpu_stages(
         message = f"skipped: only {ratio:.0%} of frames registered"
         for stage in GPU_STAGES:
             job.status[stage] = message
-        print(f"[batch] {job.name} :: {message} (lower --min_registration_ratio to force)")
-        return job
+        reporter.write(f"[batch] {job.name} :: {message} "
+                       f"(lower --min_registration_ratio to force)", force=True)
+    elif set(GPU_STAGES) & set(args.stages):
+        gpu_id = gpu_queue.get()
+        env = dict(os.environ)
+        env["CUDA_VISIBLE_DEVICES"] = gpu_id
+        try:
+            run_stage_sequence(job, GPU_STAGES, args, env=env, reporter=reporter)
+        finally:
+            gpu_queue.put(gpu_id)
 
-    gpu_id = gpu_queue.get()
-    env = dict(os.environ)
-    env["CUDA_VISIBLE_DEVICES"] = gpu_id
-    try:
-        run_stage_sequence(job, GPU_STAGES, args, env=env)
-    finally:
-        gpu_queue.put(gpu_id)
+    if "upload" in args.stages:
+        run_stage_sequence(job, UPLOAD_STAGES, args, env=None, reporter=reporter)
+    reporter.phase_finished("gpu")
     return job
 
 
-def write_manifest(out_root: Path, jobs: list[SceneJob], lock: threading.Lock) -> None:
+def write_manifest(out_root: Path, jobs: list[SceneJob], lock: threading.Lock, name: str) -> None:
     """Write the per-video status manifest, overwriting the previous version.
 
     Args:
         out_root: Reconstruction root the manifest lives in.
         jobs: All jobs, processed or not.
         lock: Guards concurrent writes from worker threads.
+        name: Manifest file name (shard-specific when `--shard` is used, so
+            nodes sharing an output directory do not overwrite each other).
     """
     with lock:
         out_root.mkdir(parents=True, exist_ok=True)
@@ -727,7 +1288,28 @@ def write_manifest(out_root: Path, jobs: list[SceneJob], lock: threading.Lock) -
             }
             for job in jobs
         ]
-        (out_root / "manifest.json").write_text(json.dumps(payload, indent=2))
+        (out_root / name).write_text(json.dumps(payload, indent=2))
+
+
+def upload_manifest(args: argparse.Namespace) -> None:
+    """Copy this run's manifest to S3, next to the uploaded scenes.
+
+    Args:
+        args: Parsed CLI arguments.
+    """
+    manifest = args.out_root / args.manifest_name
+    if not manifest.exists():
+        return
+    command = [*args.s3_cli.split(), "s3", "cp", str(manifest),
+               f"{args.s3_dest.rstrip('/')}/manifest/{args.manifest_name}", "--only-show-errors"]
+    if args.dry_run:
+        print(f"[dry-run] manifest :: upload :: {' '.join(command)}")
+        return
+    result = subprocess.run(command, check=False)
+    if result.returncode != 0:
+        print(f"[batch] WARNING: uploading {args.manifest_name} failed with code {result.returncode}")
+    else:
+        print(f"[batch] manifest uploaded to {args.s3_dest.rstrip('/')}/manifest/{args.manifest_name}")
 
 
 def process_all(jobs: list[SceneJob], args: argparse.Namespace) -> None:
@@ -744,38 +1326,82 @@ def process_all(jobs: list[SceneJob], args: argparse.Namespace) -> None:
             gpu_queue.put(gpu_id)
 
     manifest_lock = threading.Lock()
-    needs_gpu = bool(set(GPU_STAGES) & set(args.stages))
-    num_gpu_done = 0
-    started_at = time.perf_counter()
+    uses_gpu = bool(set(GPU_STAGES) & set(args.stages))
+    needs_post = uses_gpu or "upload" in args.stages
+    # a GPU-free run (upload only) is network bound, so do not let the card count
+    # throttle it
+    post_workers = max(1, len(gpu_ids) * args.jobs_per_gpu) if uses_gpu else args.sfm_workers
 
-    with ThreadPoolExecutor(max_workers=args.sfm_workers) as cpu_pool, \
-         ThreadPoolExecutor(max_workers=max(1, len(gpu_ids) * args.jobs_per_gpu)) as gpu_pool:
-        cpu_futures = [cpu_pool.submit(run_cpu_stages, job, args) for job in jobs]
-        gpu_futures: list[Future[SceneJob]] = []
+    totals: dict[str, int] = {}
+    if set(CPU_STAGES) & set(args.stages):
+        totals["cpu"] = len(jobs)
+    if needs_post:
+        totals["gpu"] = len(jobs)
+    reporter = ProgressReporter(mode=args.progress, totals=totals)
 
-        try:
-            for future in as_completed(cpu_futures):
-                job = future.result()
-                write_manifest(args.out_root, jobs, manifest_lock)
-                cpu_failed = any(status.startswith("failed") for status in job.status.values())
-                if needs_gpu and not cpu_failed:
-                    gpu_futures.append(gpu_pool.submit(run_gpu_stages, job, args, gpu_queue))
+    stop_heartbeat = threading.Event()
 
-            for future in as_completed(gpu_futures):
-                job = future.result()
-                num_gpu_done += 1
-                write_manifest(args.out_root, jobs, manifest_lock)
-                elapsed = (time.perf_counter() - started_at) / 60.0
-                print(f"[batch] {num_gpu_done}/{len(gpu_futures)} scenes finished "
-                      f"({job.name}), elapsed {elapsed:.1f} min")
-        except KeyboardInterrupt:
-            print("[batch] interrupted, cancelling queued work "
-                  "(running subprocesses are left to finish)")
-            for future in cpu_futures + gpu_futures:
-                future.cancel()
-            raise
+    def heartbeat_loop() -> None:
+        """Print a status line every `--heartbeat` seconds until the run ends."""
+        while not stop_heartbeat.wait(args.heartbeat):
+            reporter.heartbeat()
 
-    write_manifest(args.out_root, jobs, manifest_lock)
+    heartbeat_thread: threading.Thread | None = None
+    if args.heartbeat > 0 and not args.dry_run:
+        heartbeat_thread = threading.Thread(target=heartbeat_loop, daemon=True)
+        heartbeat_thread.start()
+
+    try:
+        with ThreadPoolExecutor(max_workers=args.sfm_workers) as cpu_pool, \
+             ThreadPoolExecutor(max_workers=post_workers) as gpu_pool:
+            cpu_futures = [cpu_pool.submit(run_cpu_stages, job, args, reporter) for job in jobs]
+            gpu_futures: list[Future[SceneJob]] = []
+
+            try:
+                for future in as_completed(cpu_futures):
+                    job = future.result()
+                    write_manifest(args.out_root, jobs, manifest_lock, args.manifest_name)
+                    cpu_failed = any(status.startswith("failed") for status in job.status.values())
+                    if needs_post and not cpu_failed:
+                        gpu_futures.append(
+                            gpu_pool.submit(run_gpu_stages, job, args, gpu_queue, reporter))
+                    elif needs_post:
+                        reporter.phase_finished("gpu")  # keep the bar honest
+
+                for future in as_completed(gpu_futures):
+                    future.result()
+                    write_manifest(args.out_root, jobs, manifest_lock, args.manifest_name)
+            except KeyboardInterrupt:
+                reporter.write("[batch] interrupted, cancelling queued work "
+                               "(running subprocesses are left to finish)", force=True)
+                for future in cpu_futures + gpu_futures:
+                    future.cancel()
+                raise
+    finally:
+        stop_heartbeat.set()
+        if heartbeat_thread is not None:
+            heartbeat_thread.join(timeout=1.0)
+        reporter.close()
+
+    write_manifest(args.out_root, jobs, manifest_lock, args.manifest_name)
+
+
+def tail_log(scene_dir: Path, stage: str, num_lines: int) -> str:
+    """Read the last lines of a stage log.
+
+    Args:
+        scene_dir: Scene root.
+        stage: Stage whose log to read.
+        num_lines: How many trailing lines to keep.
+
+    Returns:
+        The indented tail, or an empty string if there is nothing to show.
+    """
+    log_path = scene_dir / "logs" / f"{stage}.log"
+    if num_lines <= 0 or not log_path.exists():
+        return ""
+    lines = log_path.read_text(errors="replace").splitlines()[-num_lines:]
+    return "\n".join(f"      {line}" for line in lines)
 
 
 def summarize(jobs: list[SceneJob], args: argparse.Namespace) -> None:
@@ -792,19 +1418,24 @@ def summarize(jobs: list[SceneJob], args: argparse.Namespace) -> None:
         done = sum(1 for job in jobs if job.status.get(stage) == "done")
         skipped = sum(1 for job in jobs if str(job.status.get(stage, "")).startswith("skipped"))
         failed = sum(1 for job in jobs if str(job.status.get(stage, "")).startswith("failed"))
-        print(f"{stage:<8} done={done:<4} skipped={skipped:<4} failed={failed}")
+        total_seconds = sum(job.timings.get(stage, 0.0) for job in jobs)
+        print(f"{stage:<8} done={done:<4} skipped={skipped:<4} failed={failed:<4} "
+              f"total={format_duration(total_seconds)}")
 
     failures = [
-        (job.name, stage, status)
+        (job, stage, status)
         for job in jobs
         for stage, status in job.status.items()
         if status.startswith("failed")
     ]
     if failures:
         print("\nfailures:")
-        for name, stage, status in failures:
-            print(f"  {name} :: {stage} :: {status}")
-    print(f"\nmanifest: {args.out_root / 'manifest.json'}")
+        for job, stage, status in failures:
+            print(f"  {job.name} :: {stage} :: {status}")
+            tail = tail_log(job.scene_dir, stage, args.tail_lines)
+            if tail:
+                print(f"    last {args.tail_lines} log lines:\n{tail}")
+    print(f"\nmanifest: {args.out_root / args.manifest_name}")
 
 
 def parse_int_list(value: str | None) -> list[int] | None:
@@ -819,6 +1450,31 @@ def parse_int_list(value: str | None) -> list[int] | None:
     if not value:
         return None
     return [int(item.strip()) for item in value.split(",") if item.strip()]
+
+
+def parse_shard(value: str | None, parser: argparse.ArgumentParser) -> tuple[int, int]:
+    """Parse a ``"I/N"`` shard specification.
+
+    Args:
+        value: Shard string such as ``"2/4"``, or None for "no sharding".
+        parser: Parser used to report a usage error.
+
+    Returns:
+        Tuple of (shard index, number of shards); (0, 1) when `value` is None.
+
+    Raises:
+        SystemExit: If the string is malformed or the index is out of range.
+    """
+    if not value:
+        return 0, 1
+    try:
+        index_text, count_text = value.split("/")
+        shard_index, num_shards = int(index_text), int(count_text)
+    except ValueError:
+        parser.error(f"--shard must look like 'I/N' (0-based), got {value!r}")
+    if num_shards < 1 or not 0 <= shard_index < num_shards:
+        parser.error(f"--shard {value!r}: need 1 <= N and 0 <= I < N")
+    return shard_index, num_shards
 
 
 def parse_args() -> argparse.Namespace:
@@ -866,6 +1522,14 @@ def parse_args() -> argparse.Namespace:
     extract_group.add_argument("--scale_ratio", type=float, default=0.5, help="frame downscale factor")
     extract_group.add_argument("--img_ext", type=str, default="png", choices=("png", "jpg"))
     extract_group.add_argument("--max_frames", type=int, default=None, help="cap frames per video")
+    extract_group.add_argument("--min_extract_ratio", type=float, default=0.9,
+                               help="an existing input/ counts as extracted only if it holds at "
+                                    "least this fraction of duration x fps frames; guards against "
+                                    "resuming on an interrupted extraction")
+    extract_group.add_argument("--reextract_incomplete", action="store_true",
+                               help="rebuild scenes with a truncated input/ from scratch "
+                                    "(deletes their poses / gaussians / mesh) instead of "
+                                    "reporting them as failed")
 
     filter_group = parser.add_argument_group("frame quality control")
     filter_group.add_argument("--target_frames", type=int, default=500,
@@ -880,6 +1544,23 @@ def parse_args() -> argparse.Namespace:
                               help="minimum triangulated observations for a training view")
     filter_group.add_argument("--train_sharpness_ratio", type=float, default=0.5,
                               help="training-view blur threshold, relative to the median")
+
+    color_group = parser.add_argument_group("colour normalisation")
+    color_group.add_argument("--no_color", action="store_true",
+                             help="skip the colour stage (leave the camera's auto white balance "
+                                  "drift in the frames)")
+    color_group.add_argument("--color_strength", type=float, default=1.0,
+                             help="white-balance correction: 0 = off, 1 = match the sequence median")
+    color_group.add_argument("--color_exposure", type=str, default="none",
+                             choices=("none", "global", "highpass"),
+                             help="brightness handling; 'none' measured best, see color_normalize.py")
+    color_group.add_argument("--color_smooth_window", type=int, default=5,
+                             help="median filter length for the fitted gains, in frames")
+    color_group.add_argument("--color_reference", type=Path, default=None,
+                             help="color_stats.json whose reference every scene should match, so a "
+                                  "whole time series gets one look instead of one look per video")
+    color_group.add_argument("--color_workers", type=int, default=8,
+                             help="process pool size inside one colour job")
 
     sfm_group = parser.add_argument_group("structure from motion")
     sfm_group.add_argument("--mapper", type=str, default="global", choices=("global", "incremental"),
@@ -902,22 +1583,60 @@ def parse_args() -> argparse.Namespace:
     train_group.add_argument("--depth_trunc", type=float, default=5.0)
     train_group.add_argument("--num_cluster", type=int, default=50)
 
+    upload_group = parser.add_argument_group("S3 upload")
+    upload_group.add_argument("--s3_dest", type=str, default=None,
+                              help="destination prefix, e.g. "
+                                   "s3://img-gen/experiments/tianhang/demeter_result "
+                                   "(required by the 'upload' stage)")
+    upload_group.add_argument("--upload_what", type=str, default="mesh",
+                              choices=tuple(UPLOAD_FILTERS),
+                              help="mesh = mesh + poses + QC (~55 MB/video), "
+                                   "mesh+gaussians adds point_cloud.ply (~0.5 GB/video), "
+                                   "all = the whole scene directory")
+    upload_group.add_argument("--s3_cli", type=str, default="conductor",
+                              help="s3 client to shell out to ('conductor' or 'aws')")
+
+    shard_group = parser.add_argument_group("multi-node sharding")
+    shard_group.add_argument("--shard", type=str, default=None,
+                             help="'I/N': process only shard I of N, 0-based; run the same "
+                                  "command with I=0..N-1 on N nodes")
+    shard_group.add_argument("--shard_unit", type=str, default="plant", choices=("plant", "scene"),
+                             help="plant = all dates of one plant stay on one node, "
+                                  "scene = round-robin over videos (more even)")
+
     sched_group = parser.add_argument_group("scheduling")
     sched_group.add_argument("--gpus", type=str, default="0", help="comma-separated CUDA device ids")
     sched_group.add_argument("--jobs_per_gpu", type=int, default=1,
                              help="concurrent train/mesh jobs per GPU")
     sched_group.add_argument("--sfm_workers", type=int, default=8,
-                             help="concurrent CPU-stage jobs (extract/filter/sfm/views)")
+                             help="concurrent CPU-stage jobs (extract/filter/color/sfm/views)")
     sched_group.add_argument("--stage_timeout", type=float, default=None,
                              help="kill a stage after this many seconds")
     sched_group.add_argument("--force", action="store_true", help="redo stages whose outputs exist")
     sched_group.add_argument("--dry_run", action="store_true", help="print commands without running")
+
+    display_group = parser.add_argument_group("progress display")
+    display_group.add_argument("--progress", type=str, default="bar",
+                               choices=("bar", "plain", "none"),
+                               help="bar = tqdm per phase + one line per finished stage, "
+                                    "plain = lines only (good for nohup), none = failures only")
+    display_group.add_argument("--heartbeat", type=float, default=60.0,
+                               help="seconds between 'what is running right now' lines (0 = off)")
+    display_group.add_argument("--tee", action="store_true",
+                               help="also echo each child's output live (throttled to one line "
+                                    "every 2 s per stage); default only for a single video")
+    display_group.add_argument("--no_tee", action="store_true",
+                               help="never echo child output, even for a single video")
+    display_group.add_argument("--tail_lines", type=int, default=20,
+                               help="log lines to print after a failed stage (0 = none)")
     args = parser.parse_args()
 
     args.stages = tuple(stage.strip() for stage in args.stages.split(",") if stage.strip())
     unknown = [stage for stage in args.stages if stage not in STAGES]
     if unknown:
         parser.error(f"unknown stage(s): {unknown}; valid stages are {list(STAGES)}")
+    if args.no_color:
+        args.stages = tuple(stage for stage in args.stages if stage != "color")
 
     args.dates = [date.strip() for date in args.dates.split(",")] if args.dates else None
     args.videos = [video.strip() for video in args.videos.split(",")] if args.videos else None
@@ -928,6 +1647,21 @@ def parse_args() -> argparse.Namespace:
     )
     if args.correspondence is None:
         args.correspondence = args.data_root / "correspondence.csv"
+
+    if args.progress == "bar" and (not sys.stdout.isatty() or args.dry_run):
+        args.progress = "plain"  # a tqdm bar is unreadable in a nohup log / next to dry-run output
+    if args.tee and args.no_tee:
+        parser.error("--tee and --no_tee are mutually exclusive")
+
+    args.shard_index, args.num_shards = parse_shard(args.shard, parser)
+    args.manifest_name = ("manifest.json" if args.num_shards == 1
+                          else f"manifest_shard{args.shard_index}of{args.num_shards}.json")
+
+    if "upload" in args.stages and not args.s3_dest:
+        parser.error("the 'upload' stage needs --s3_dest, e.g. "
+                     "--s3_dest s3://img-gen/experiments/tianhang/demeter_result")
+    if args.s3_dest and not args.s3_dest.startswith("s3://"):
+        parser.error(f"--s3_dest must be an s3:// URI, got {args.s3_dest!r}")
 
     if args.iterations <= SAVE_ITERATION:
         parser.error(f"--iterations must be > {SAVE_ITERATION}: train.py only saves a checkpoint "
@@ -947,14 +1681,29 @@ def main() -> None:
     """CLI entry point."""
     args = parse_args()
     jobs = build_job_list(args)
+    if args.num_shards > 1:
+        total = len(jobs)
+        jobs = apply_shard(jobs, args.shard_index, args.num_shards, args.shard_unit)
+        print(f"[batch] shard {args.shard_index}/{args.num_shards} by {args.shard_unit}: "
+              f"{len(jobs)}/{total} video(s) on this node")
+        if not jobs:
+            print("[batch] nothing assigned to this shard, exiting")
+            return
     listed = sum(1 for job in jobs if job.plant_index is not None)
+    # a single video is almost always a debug run: show its output live
+    if len(jobs) == 1 and not args.no_tee:
+        args.tee = True
     print(f"[batch] {len(jobs)} video(s) from {args.data_root} "
           f"({listed} listed in correspondence.csv), order={args.order}")
     print(f"[batch] stages={list(args.stages)} gpus={args.gpus} "
           f"jobs_per_gpu={args.jobs_per_gpu} sfm_workers={args.sfm_workers} "
           f"fps={args.fps} target_frames={args.target_frames}")
+    if "upload" in args.stages:
+        print(f"[batch] uploading '{args.upload_what}' per scene to {args.s3_dest.rstrip('/')}/recon/")
     process_all(jobs, args)
     summarize(jobs, args)
+    if "upload" in args.stages:
+        upload_manifest(args)
 
 
 if __name__ == "__main__":
