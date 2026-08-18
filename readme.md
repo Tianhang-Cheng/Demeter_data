@@ -95,6 +95,36 @@ pycolmap.create_default_bundle_adjuster(o, pycolmap.BundleAdjustmentConfig(),
                                         pycolmap.Reconstruction())   # 抛错就是没编
 ```
 
+**调 mapper 参数也别指望**。同一个 500 帧数据库、独占机器、8 线程实测：
+
+| config | 总时间 | 点数 | 重投影误差 | 结论 |
+| --- | --- | --- | --- | --- |
+| 默认（CPU build） | 29.8 min | 203319 | 0.3344 px | 基线 |
+| 默认（CUDA build） | 29.0 min | 203319 | 0.3344 px | 无差别 |
+| `keep_max_num_tracks=150k` | 40.9 min | 203325 | 0.3340 px | 上限没生效（tracks 仍是 245618），纯噪声 |
+| `ITERATIVE_SCHUR` + `ba_num_iterations=2` + 跳过 retriangulation + `tracks=100k` | 34.0 min | 98942 | 0.3779 px | **更慢且更差** |
+
+两个具体教训：`ITERATIVE_SCHUR`/`SCHUR_JACOBI` 在这个规模上是灾难 —— BA 单轮 257 s → 753 s
+（500 相机的直接稀疏 Schur 本来就便宜，迭代解法要跑很多 PCG）；`keep_max_num_tracks` 设 100k
+会把点云砍半（203319 → 98942），而 2DGS 是用稀疏点初始化高斯的，等于变相降质。**保持默认。**
+
+还有一件必须知道的事：**这个 mapper 的运行时间方差极大**。`random_seed=-1` 是不确定的，
+上表里 `keep_max_num_tracks=150k` 那行做的是和基线完全一样的工作（点数一致），
+retriangulation 却从 406 s 变成 1114 s，总时间差 41%。所以单次 A/B 分辨不出 40% 以内的差异，
+要么跑多次取中位数，要么换个小场景测。
+
+真正还没试、且值得试的一条：日志末尾 COLMAP 自己在提示
+
+```
+W global_pipeline.cc:57] Less than 50% of cameras have prior focal lengths. The global
+  mapper depends on reasonably good focal length priors to perform well. Consider running
+  'colmap view_graph_calibrator' before 'colmap global_mapper' or providing camera
+  calibrations manually.
+```
+
+现在的焦距是 COLMAP 按 `1.2 × max_dim` 猜的（960×540 → 1152 px），不是真实先验。
+把手机的真实焦距喂进去（或先跑 `view_graph_calibrator`）有可能同时改善收敛速度和质量。
+
 两条不要走的弯路：
 
 - **别去编 `glomap/`**。那个 checkout 是 `1.2.0`，它自己 README 第一行写着 `[DEPRECATED] ...
@@ -126,22 +156,10 @@ python batch_demeter.py --gpus 0,1,2,3,4,5,6,7 --jobs_per_gpu 2 \
 # 或者分两趟：CPU 活先干完，再排 GPU + 上传
 python batch_demeter.py --stages extract,filter,color,sfm,views --sfm_workers 10 --sfm_threads 8
 python batch_demeter.py --stages train,mesh,upload --gpus 0,1,2,3,4,5,6,7 --jobs_per_gpu 2 --s3_dest $DST
+
+
+cd /mnt/task_runtime/Demeter_data && OMP_NUM_THREADS=8 JOBS_PER_GPU=1 SFM_WORKERS=6 ./run.sh
 ```
-
-- 子集：`--plants 1,2,3`、`--dates 03312026`、`--videos IMG_7811`、`--limit N`。
-  默认按 `data/correspondence.csv` 顺序走，所以同一株植物的 10 个日期连着出结果。
-- 并发：`sfm_workers * sfm_threads ≤ 88`；`--jobs_per_gpu 2` 时 80G 显存够。
-- 进度：默认两条 tqdm（`cpu` / `gpu`）+ 每个阶段结束一行 + 每 60 s 一行心跳；
-  `nohup` / 重定向时自动降级成 `--progress plain`，所以
-  `nohup python batch_demeter.py ... > run.log &` 直接可读。
-  想看某个正在跑的阶段：`tail -f recon/<date>/<video>/logs/<stage>.log`。
-- 多 node：每台跑同一条命令，只改 `--shard I/4`（0-based，同一株植物不会被切开），
-  各写各的 `manifest_shard<I>of<N>.json`，结果都往同一个 `$DST/recon/` 汇。
-  每台要自己下一份 `data/` 并 build 一次 `x11_stubs`。
-
-耗时（实测外推，`--target_frames 500`）：瓶颈是 CPU 段的 sfm，40–70 min/video，
-10 路并发跑完 199 个约 15–25 h；GPU 段 25–35 min/video，和 CPU 段重叠。
-嫌慢就 `--target_frames 300`（最有效）或 `--overlap 10`。磁盘 2–3 GB/video，全量 400–600 GB。
 
 # 断点续跑
 
@@ -150,7 +168,7 @@ python batch_demeter.py --stages train,mesh,upload --gpus 0,1,2,3,4,5,6,7 --jobs
 
 | 阶段 | 做完的标志 |
 | --- | --- |
-| extract | `input/` 帧数 ≥ 0.9 × 时长×fps |
+| extract | `input/` + `input_rejected/` 帧数 ≥ 0.9 × 时长×fps |
 | filter | `frame_quality.json` |
 | color | `color_stats.json` |
 | sfm | `sparse/0/points3D.bin` |

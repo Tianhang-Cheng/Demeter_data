@@ -394,6 +394,24 @@ def count_images(directory: Path) -> int:
                if path.suffix.lower() in {".png", ".jpg", ".jpeg"})
 
 
+def count_extracted_frames(scene_dir: Path) -> int:
+    """Count every frame the extraction produced, rejected ones included.
+
+    `filter_frames.py --mode pre` moves the frames it drops out of `input/` and
+    into `input_rejected/`, so once the filter stage has run `input/` alone
+    under-counts the extraction -- it holds at most `--target_frames`. Summing
+    both directories keeps the completeness check below comparable with the
+    video's frame count no matter which later stages already ran.
+
+    Args:
+        scene_dir: The scene directory.
+
+    Returns:
+        Number of frames extracted from the video.
+    """
+    return count_images(scene_dir / "input") + count_images(scene_dir / "input_rejected")
+
+
 def mesh_path(scene_dir: Path) -> Path:
     """Return the final decimated-mesh path for a scene.
 
@@ -463,6 +481,9 @@ def extract_is_complete(job: SceneJob, args: argparse.Namespace) -> bool:
     orbit -- SfM and training then succeed on a partial scene and the hole only
     shows up in the mesh.
 
+    Counts `input_rejected/` too, otherwise a scene whose filter stage already
+    ran looks truncated (the QC moved the frames it dropped out of `input/`).
+
     Args:
         job: The scene job to inspect.
         args: Parsed CLI arguments (`fps`, `min_extract_ratio`).
@@ -470,7 +491,7 @@ def extract_is_complete(job: SceneJob, args: argparse.Namespace) -> bool:
     Returns:
         True if the extraction can be skipped.
     """
-    found = count_images(job.scene_dir / "input")
+    found = count_extracted_frames(job.scene_dir)
     if found == 0:
         return False
     expected = expected_frame_count(job.video_path, args.fps)
@@ -1175,7 +1196,7 @@ def handle_incomplete_extract(job: SceneJob, args: argparse.Namespace,
     Returns:
         True if processing may continue, False if the scene was failed.
     """
-    found = count_images(job.scene_dir / "input")
+    found = count_extracted_frames(job.scene_dir)
     if found == 0 or extract_is_complete(job, args):
         return True
     expected = expected_frame_count(job.video_path, args.fps)

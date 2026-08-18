@@ -4,3 +4,4 @@
 x11_stubs/*.so.6
 __pycache__/
 *.log
+/sequences
