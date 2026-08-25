@@ -6,3 +6,5 @@ __pycache__/
 *.log
 /sequences
 /sequences_f32
+/sequences_f32_normalized
+/sequences_f32_normalized_crop
