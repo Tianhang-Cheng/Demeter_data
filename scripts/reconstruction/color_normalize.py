@@ -47,10 +47,10 @@ normalised frames fit gains of ~1.
 
 Examples
 --------
-    python color_normalize.py -s recon/03312026/IMG_7811
-    python color_normalize.py -s recon/03312026/IMG_7811 --dry_run       # measure only
-    python color_normalize.py -s recon/03312026/IMG_7811 --frames_dir images
-    python color_normalize.py -s recon/03312026/IMG_7811 --exposure highpass
+    python scripts/reconstruction/color_normalize.py -s recon/03312026/IMG_7811
+    python scripts/reconstruction/color_normalize.py -s recon/03312026/IMG_7811 --dry_run       # measure only
+    python scripts/reconstruction/color_normalize.py -s recon/03312026/IMG_7811 --frames_dir images
+    python scripts/reconstruction/color_normalize.py -s recon/03312026/IMG_7811 --exposure highpass
 """
 
 from __future__ import annotations

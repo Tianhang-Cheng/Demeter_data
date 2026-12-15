@@ -2,11 +2,11 @@
 #
 # Demeter 批量重建的启动 / 清理包装。
 #
-#   ./run.sh                      清掉旧 job,断点续跑(保留 recon/)
-#   ./run.sh --wipe               清掉旧 job + 删 recon/,从零重跑
-#   ./run.sh stop                 只清掉旧 job
-#   ./run.sh status               看现在在跑什么
-#   ./run.sh -- --videos IMG_7811 --gpus 0     冒烟:多余参数透传给 batch_demeter.py
+#   scripts/reconstruction/run_batch.sh                      清掉旧 job,断点续跑(保留 recon/)
+#   scripts/reconstruction/run_batch.sh --wipe               清掉旧 job + 删 recon/,从零重跑
+#   scripts/reconstruction/run_batch.sh stop                 只清掉旧 job
+#   scripts/reconstruction/run_batch.sh status               看现在在跑什么
+#   scripts/reconstruction/run_batch.sh -- --videos IMG_7811 --gpus 0     冒烟:多余参数透传给 batch_demeter.py
 #
 # 为什么要这个脚本:batch_demeter.py 自己不防重复启动,两个进程跑同一个 recon/
 # 会互相踩(一个在写 input/000251.png.tmp.png,另一个把它当成一帧去读),
@@ -14,12 +14,13 @@
 #
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 本脚本位于 scripts/reconstruction/，项目根目录在上两级
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$SCRIPT_DIR"
 
 # ---- 可用环境变量覆盖 -------------------------------------------------------
 PYTHON="${PYTHON:-/miniforge/envs/3.10.11/bin/python}"
-BATCH_SCRIPT="${BATCH_SCRIPT:-batch_demeter.py}"   # 换驱动脚本 / 沙箱自测用
+BATCH_SCRIPT="${BATCH_SCRIPT:-scripts/reconstruction/batch_demeter.py}"   # 换驱动脚本 / 沙箱自测用
 OUT_ROOT="${OUT_ROOT:-$SCRIPT_DIR/recon}"
 GPUS="${GPUS:-0,1,2,3,4,5,6,7}"
 JOBS_PER_GPU="${JOBS_PER_GPU:-2}"
@@ -46,7 +47,7 @@ STAGE_SCRIPTS=(
     render.py
 )
 
-log() { printf '[run.sh] %s\n' "$*" >&2; }
+log() { printf '[run_batch] %s\n' "$*" >&2; }
 
 # ---- 找进程 -----------------------------------------------------------------
 # 不用 `pgrep -f <脚本名>`:那是拿子串去撞整条命令行,任何命令行里出现
@@ -70,7 +71,7 @@ is_pipeline_proc() {
     for arg in "${PROC_ARGV[@]}"; do
         name="${arg##*/}"
         if [[ "$kind" == "batch" ]]; then
-            [[ "$name" == "$BATCH_SCRIPT" ]] && return 0
+            [[ "$name" == "${BATCH_SCRIPT##*/}" ]] && return 0
         else
             for script in "${STAGE_SCRIPTS[@]}"; do
                 [[ "$name" == "$script" ]] && matched_script=1
@@ -159,7 +160,7 @@ stop_jobs() {
         rm -f "$PID_FILE"
     fi
 
-    # 2) 手工 `python batch_demeter.py ...` 起的、或上次没收干净的
+    # 2) 手工 `python scripts/reconstruction/batch_demeter.py ...` 起的、或上次没收干净的
     for pid in $(find_pipeline_pids batch); do
         log "停掉遗留的 $BATCH_SCRIPT (pid $pid)"
         kill_tree "$pid"
@@ -195,7 +196,7 @@ wipe_out_root() {
     local size
     size="$(du -sh "$OUT_ROOT" 2>/dev/null | cut -f1)"
     if [[ "${ASSUME_YES:-0}" != "1" && -t 0 ]]; then
-        read -r -p "[run.sh] 删除 $OUT_ROOT ($size)?已上传 S3 的结果不受影响。[y/N] " reply
+        read -r -p "[run_batch] 删除 $OUT_ROOT ($size)?已上传 S3 的结果不受影响。[y/N] " reply
         [[ "$reply" == [yY] ]] || { log "取消"; exit 1; }
     fi
     log "删除 $OUT_ROOT ($size)"
@@ -209,7 +210,7 @@ show_status() {
     if [[ ${#pids[@]} -eq 0 ]]; then
         log "没有 $BATCH_SCRIPT 在跑"
     else
-        ((${#pids[@]} > 1)) && log "警告:${#pids[@]} 个 $BATCH_SCRIPT 同时在跑,它们会互相踩,跑 './run.sh' 收拾"
+        ((${#pids[@]} > 1)) && log "警告:${#pids[@]} 个 $BATCH_SCRIPT 同时在跑,它们会互相踩,跑 'scripts/reconstruction/run_batch.sh' 收拾"
         ps -o pid,etime,args -p "${pids[@]}" | sed 's/^/  /'
         mapfile -t stage_pids < <(find_pipeline_pids stage)
         log "stage 进程:${#stage_pids[@]} 个"
@@ -265,7 +266,7 @@ start_job() {
     log "已启动 (pid $pid)"
     log "日志:tail -f $LOG_LINK"
     log "某个阶段的细节:tail -f $OUT_ROOT/<date>/<video>/logs/<stage>.log"
-    log "停掉:./run.sh stop"
+    log "停掉:scripts/reconstruction/run_batch.sh stop"
 }
 
 # ---- 参数 -------------------------------------------------------------------

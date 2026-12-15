@@ -1,0 +1,10 @@
+{
+  "id_to_slot": {
+    "0": 0,
+    "1": 3,
+    "2": 1,
+    "3": 2
+  },
+  "corner_indices": [1, 0, 3, 2],
+  "note": "Inferred from multi-tag video observations. Slot 0 (+X) is assigned to physical ID 0; the global yaw is a coordinate convention. The printed tag pattern is rotated 180 degrees relative to the layout's BL/BR/TR/TL corner order."
+}

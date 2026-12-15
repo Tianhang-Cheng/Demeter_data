@@ -60,10 +60,10 @@ where no Python ``except`` can reach it.
 Run this only after ``fit_pot_circle.py`` has produced ``_circle.json`` files.
 
 Examples:
-    python align_pot_orientation.py --all
-    python align_pot_orientation.py --plant plant_01
-    python align_pot_orientation.py --plant plant_01 --date 2026-03-31 --preview
-    python align_pot_orientation.py --plant plant_01 --date 2026-03-31 --in-process
+    python scripts/sequences/align_pot_orientation.py --all
+    python scripts/sequences/align_pot_orientation.py --plant plant_01
+    python scripts/sequences/align_pot_orientation.py --plant plant_01 --date 2026-03-31 --preview
+    python scripts/sequences/align_pot_orientation.py --plant plant_01 --date 2026-03-31 --in-process
 """
 
 from __future__ import annotations
@@ -439,7 +439,7 @@ def process_one(
             print("  Error: cannot tell whether the interrupted flip landed "
                   "(census missing, symmetric, or the mesh changed).")
             print(f"  Rebuild this file from source instead:\n"
-                  f"    python fit_pot_circle.py --plant {out_dir.name} "
+                  f"    python scripts/sequences/fit_pot_circle.py --plant {out_dir.name} "
                   f"--date {stem} --force")
             return STATUS_UNDECIDED
         mesh_carries_flip = differs
@@ -796,7 +796,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--out-root", type=Path,
-        default=Path(__file__).resolve().parent / "sequences_f32_normalized",
+        default=Path(__file__).resolve().parents[2] / "sequences_f32_normalized",
         help="Root holding fit_pot_circle.py's output "
              "(default: ./sequences_f32_normalized). Edited in place.",
     )

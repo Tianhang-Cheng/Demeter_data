@@ -1,0 +1,29 @@
+diff --git a/milo/utils/__init__.py b/milo/utils/__init__.py
+new file mode 100644
+index 0000000..03aa07a
+--- /dev/null
++++ b/milo/utils/__init__.py
+@@ -0,0 +1 @@
++"""MILo utility modules."""
+diff --git a/submodules/diff-gaussian-rasterization_gof/cuda_rasterizer/forward.cu b/submodules/diff-gaussian-rasterization_gof/cuda_rasterizer/forward.cu
+index 50e6390..9102f24 100644
+--- a/submodules/diff-gaussian-rasterization_gof/cuda_rasterizer/forward.cu
++++ b/submodules/diff-gaussian-rasterization_gof/cuda_rasterizer/forward.cu
+@@ -980,7 +980,7 @@ integrateCUDA(
+ 				// pixel.
+ 				last_contributor = contributor;
+ 
+-				contributed_ids[n_contrib_local] = (u_int16_t)contributor;
++				contributed_ids[n_contrib_local] = (uint16_t)contributor;
+ 				n_contrib_local += 1;
+ 
+ 				if (n_contrib_local >= MAX_NUM_CONTRIBUTORS * 4){
+@@ -1142,7 +1142,7 @@ integrateCUDA(
+ 					second_done = true;
+ 					continue;
+ 				}
+-				if (num_iterated != (u_int32_t)contributed_ids[num_contributed_second]){
++				if (num_iterated != (uint32_t)contributed_ids[num_contributed_second]){
+ 					continue;
+ 				} else{
+ 					num_contributed_second += 1;

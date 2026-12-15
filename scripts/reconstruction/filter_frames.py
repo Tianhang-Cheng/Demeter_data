@@ -24,8 +24,8 @@ its neighbours still support the pose graph.
 
 Examples
 --------
-    python filter_frames.py -s recon/03312026/IMG_7811 --mode pre --target_frames 300
-    python filter_frames.py -s recon/03312026/IMG_7811 --mode post
+    python scripts/reconstruction/filter_frames.py -s recon/03312026/IMG_7811 --mode pre --target_frames 300
+    python scripts/reconstruction/filter_frames.py -s recon/03312026/IMG_7811 --mode post
 """
 
 from __future__ import annotations

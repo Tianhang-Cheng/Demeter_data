@@ -30,10 +30,10 @@ isolating each file keeps one such crash from taking down the whole run (the
 same reasoning as ``batch_demeter.run_stage_command``).
 
 Examples:
-    python fit_pot_circle.py --all
-    python fit_pot_circle.py --plant plant_01
-    python fit_pot_circle.py --plant plant_01 --date 2026-03-31 --n-points 10
-    python fit_pot_circle.py --plant plant_01 --date 2026-03-31 --in-process
+    python scripts/sequences/fit_pot_circle.py --all
+    python scripts/sequences/fit_pot_circle.py --plant plant_01
+    python scripts/sequences/fit_pot_circle.py --plant plant_01 --date 2026-03-31 --n-points 10
+    python scripts/sequences/fit_pot_circle.py --plant plant_01 --date 2026-03-31 --in-process
 """
 
 from __future__ import annotations
@@ -567,7 +567,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--data-root", type=Path,
-        default=Path(__file__).resolve().parent / "sequences_f32",
+        default=Path(__file__).resolve().parents[2] / "sequences_f32",
         help="Root directory containing plant_XX/*.ply (default: ./sequences_f32).",
     )
     parser.add_argument(

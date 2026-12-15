@@ -113,7 +113,7 @@ def main() -> int:
     Returns:
         进程退出码，0 表示脚本本身跑完了（缺 mesh 不算失败）。
     """
-    root = Path(__file__).resolve().parent
+    root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--csv", type=Path, default=root / "data/correspondence.csv")
     parser.add_argument("--recon", type=Path, default=root / "recon")

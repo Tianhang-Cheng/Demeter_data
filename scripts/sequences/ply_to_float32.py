@@ -230,5 +230,5 @@ def main(src_root: pathlib.Path, dst_root: pathlib.Path, num_workers: int) -> in
 
 
 if __name__ == "__main__":
-    root = pathlib.Path("/mnt/task_runtime/Demeter_data")
+    root = pathlib.Path(__file__).resolve().parents[2]
     sys.exit(main(root / "sequences", root / "sequences_f32", num_workers=16))

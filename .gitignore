@@ -1,10 +1,40 @@
-/data
-/recon
-/recon_smoke
-x11_stubs/*.so.6
-__pycache__/
+# 数据与结果（体积大，只在本地 / 服务器上）
+/data/
+/recon/
+/recon_smoke/
+/work/
+/sequences/
+/sequences_f32/
+/sequences_f32_normalized/
+/sequences_f32_normalized_crop/
+/pot_device/
+*.ply
+*.mp4
+*.MOV
+*.mov
+
+# 密钥
+/key/
+*.token
+hf.txt
+
+# 运行时
+/logs/
+run.log
+.run.lock
+.run.pid
 *.log
-/sequences
-/sequences_f32
-/sequences_f32_normalized
-/sequences_f32_normalized_crop
+nohup.out
+
+# Python / 构建
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+x11_stubs/*.so.6
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

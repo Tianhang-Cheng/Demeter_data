@@ -1,8 +1,8 @@
 """Batch video -> 2DGS mesh reconstruction over the Demeter multi-date dataset.
 
 Linux replacement for the vendored `batch.py` (which hard-codes Windows paths
-and a `COLMAP.bat`). Lives next to the data; the 2DGS checkout is only used as
-a library of entry points, its path is `--gs_dir`.
+and a `COLMAP.bat`). The project root is two levels above this script; the
+2DGS checkout is only used as a library of entry points via `--gs_dir`.
 
 Eight stages per video:
 
@@ -53,11 +53,11 @@ Every stage is resumable: a video whose stage outputs exist is skipped unless
 
 Examples
 --------
-    python batch_demeter.py --dry_run                       # plan only
-    python batch_demeter.py --plants 1 --gpus 0             # one plant, all dates
-    python batch_demeter.py --gpus 0,1 --jobs_per_gpu 2 --sfm_workers 10
-    python batch_demeter.py --stages extract,filter,color,sfm,views --sfm_workers 16
-    python batch_demeter.py --shard 0/4 --gpus 0,1,2,3,4,5,6,7 \
+    python scripts/reconstruction/batch_demeter.py --dry_run                       # plan only
+    python scripts/reconstruction/batch_demeter.py --plants 1 --gpus 0             # one plant, all dates
+    python scripts/reconstruction/batch_demeter.py --gpus 0,1 --jobs_per_gpu 2 --sfm_workers 10
+    python scripts/reconstruction/batch_demeter.py --stages extract,filter,color,sfm,views --sfm_workers 16
+    python scripts/reconstruction/batch_demeter.py --shard 0/4 --gpus 0,1,2,3,4,5,6,7 \
         --s3_dest s3://img-gen/experiments/tianhang/demeter_result   # node 1 of 4
 """
 
@@ -81,8 +81,9 @@ from pathlib import Path
 import cv2
 
 SCRIPT_DIR: Path = Path(__file__).resolve().parent
-DEFAULT_DATA_ROOT: Path = SCRIPT_DIR / "data"
-DEFAULT_OUT_ROOT: Path = SCRIPT_DIR / "recon"
+PROJECT_ROOT: Path = SCRIPT_DIR.parent.parent
+DEFAULT_DATA_ROOT: Path = PROJECT_ROOT / "data"
+DEFAULT_OUT_ROOT: Path = PROJECT_ROOT / "recon"
 DEFAULT_GS_DIR: Path = Path("/mnt/task_runtime/Demeter/third_party/2d-gaussian-splatting")
 
 # train.py hard-codes `saving_iterations = [14500]` (train.py:253), so the
@@ -1048,7 +1049,7 @@ def stage_working_dir(stage: str, args: argparse.Namespace) -> Path:
     Returns:
         Working directory for the subprocess.
     """
-    return args.gs_dir if stage in ("extract", "train", "mesh") else SCRIPT_DIR
+    return args.gs_dir if stage in ("extract", "train", "mesh") else PROJECT_ROOT
 
 
 def read_json(path: Path) -> dict[str, object] | None:

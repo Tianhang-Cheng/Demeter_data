@@ -34,9 +34,9 @@ Each mesh is handled in a **separate child process**, for the same reason
 Run this only after ``align_pot_orientation.py`` has settled the +Z sign.
 
 Examples:
-    python annotate_plant_root_in_pot.py --all
-    python annotate_plant_root_in_pot.py --plant plant_01
-    python annotate_plant_root_in_pot.py --plant plant_01 --date 2026-03-31 --in-process
+    python scripts/sequences/annotate_plant_root_in_pot.py --all
+    python scripts/sequences/annotate_plant_root_in_pot.py --plant plant_01
+    python scripts/sequences/annotate_plant_root_in_pot.py --plant plant_01 --date 2026-03-31 --in-process
 """
 
 from __future__ import annotations
@@ -559,7 +559,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--out-root", type=Path,
-        default=Path(__file__).resolve().parent / "sequences_f32_normalized",
+        default=Path(__file__).resolve().parents[2] / "sequences_f32_normalized",
         help="Root holding the aligned _normalized.ply meshes "
              "(default: ./sequences_f32_normalized). Edited in place.",
     )

@@ -27,10 +27,10 @@ The renderer subsamples each date to a budget so the files stay a manageable
 size.  Dense dates (~400k points) still look solid at 150k points.
 
 Examples:
-    python viz_sequence.py                      # all plants, review.html + index
-    python viz_sequence.py --plant plant_01     # just that plant's review.html
-    python viz_sequence.py --plant plant_01 --open   # ...and open it in the browser
-    python viz_sequence.py --viewer-points 250000   # finer single-plant pages
+    python scripts/visualization/viz_sequence.py                      # all plants, review.html + index
+    python scripts/visualization/viz_sequence.py --plant plant_01     # just that plant's review.html
+    python scripts/visualization/viz_sequence.py --plant plant_01 --open   # ...and open it in the browser
+    python scripts/visualization/viz_sequence.py --viewer-points 250000   # finer single-plant pages
 """
 
 from __future__ import annotations
@@ -634,7 +634,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build the manual-crop sequence viewer (step 5).")
     parser.add_argument(
         "--in-root", type=Path,
-        default=SCRIPT_PATH.parent / "sequences_f32_normalized_crop",
+        default=SCRIPT_PATH.parents[2] / "sequences_f32_normalized_crop",
         help="Root of the fine-crop *_crop.ply files (default: ./sequences_f32_normalized_crop).",
     )
     parser.add_argument("--plant", default=None, help="Only this plant's review.html (skips index).")

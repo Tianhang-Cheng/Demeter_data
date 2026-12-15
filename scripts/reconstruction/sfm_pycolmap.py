@@ -23,7 +23,7 @@ Set `--use_gpu` only if you installed a CUDA-enabled build; otherwise rely on
 
 Example
 -------
-    python sfm_pycolmap.py -s /path/to/scene --mapper global --overlap 15
+    python scripts/reconstruction/sfm_pycolmap.py -s /path/to/scene --mapper global --overlap 15
 """
 
 from __future__ import annotations
@@ -316,12 +316,11 @@ def run_undistortion(
     undistort_options = pycolmap.UndistortCameraOptions()
     undistort_options.max_image_size = max_image_size
     pycolmap.undistort_images(
-        output_path=scene_dir,
-        input_path=sparse_dir,
-        image_path=image_dir,
+        output_path=str(scene_dir),
+        input_path=str(sparse_dir),
+        image_path=str(image_dir),
         output_type="COLMAP",
         undistort_options=undistort_options,
-        num_threads=num_threads,
     )
 
 

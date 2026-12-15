@@ -27,10 +27,10 @@ Only files that have a ``_normalized.ply`` (i.e. valid, non-skipped samples) are
 touched - the ``_skipped.json`` markers never enter the output.
 
 Examples:
-    python crop_sequences.py                       # radius 5, all plants
-    python crop_sequences.py --radius 4            # tighter coarse crop
-    python crop_sequences.py --plant plant_01      # just one plant
-    python crop_sequences.py --no-review           # only write the cropped pcds
+    python scripts/sequences/crop_sequences.py                       # radius 5, all plants
+    python scripts/sequences/crop_sequences.py --radius 4            # tighter coarse crop
+    python scripts/sequences/crop_sequences.py --plant plant_01      # just one plant
+    python scripts/sequences/crop_sequences.py --no-review           # only write the cropped pcds
 """
 
 from __future__ import annotations
@@ -283,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Coarse-crop + sequence review (step 4).")
     parser.add_argument(
         "--in-root", type=Path,
-        default=SCRIPT_PATH.parent / "sequences_f32_normalized",
+        default=SCRIPT_PATH.parents[2] / "sequences_f32_normalized",
         help="Root holding the aligned _normalized.ply meshes (default: ./sequences_f32_normalized).",
     )
     parser.add_argument(
